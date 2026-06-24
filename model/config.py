@@ -1,4 +1,4 @@
-"""Configuration for the transformer model (V3: TP + sequence parallel)."""
+"""Configuration for the transformer model (V4: TP + SP + pipeline parallel)."""
 
 import math
 from dataclasses import dataclass
@@ -25,12 +25,21 @@ class TransformerConfig:
     pad_token_id: int = 0
     rope_theta: float = 10000.0
     tensor_model_parallel_size: int = 1
+    pipeline_model_parallel_size: int = 1
     sequence_parallel: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by num_heads ({self.num_heads})"
+            )
+        pp = self.pipeline_model_parallel_size
+        if pp < 1:
+            raise ValueError("pipeline_model_parallel_size must be >= 1")
+        if self.num_layers % pp != 0:
+            raise ValueError(
+                f"num_layers ({self.num_layers}) must be divisible by "
+                f"pipeline_model_parallel_size ({pp})"
             )
         if self.d_head % 2 != 0:
             raise ValueError(
@@ -78,3 +87,9 @@ class TransformerConfig:
     @property
     def sequence_parallel_enabled(self) -> bool:
         return mpu.sequence_parallel_is_enabled()
+
+    @property
+    def num_layers_per_stage(self) -> int:
+        """Transformer blocks built on the current pipeline stage."""
+        pp = mpu.get_pipeline_model_parallel_world_size()
+        return self.num_layers // pp

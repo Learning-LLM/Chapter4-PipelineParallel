@@ -1,1047 +1,606 @@
-# Chapter 3 — Tensor Parallelism, Sequence Parallelism, and Parallel State
+# Chapter 4 — Pipeline Parallelism (1F1B)
 
 ## Contents
 
-- [What changed vs. chapter 2](#what-changed-vs-chapter-2)
-- [Part 1 — Parallel state](#part-1--parallel-state)
-- [Part 2 — Tensor parallelism](#part-2--tensor-parallelism)
-- [Part 3 — Sequence parallelism](#part-3--sequence-parallelism)
-  - [Why TP alone is not enough](#why-tp-alone-is-not-enough)
-  - [The all-reduce decomposition (the trick)](#the-all-reduce-decomposition-the-trick)
-  - [Communication flow (one transformer block, SP on)](#communication-flow-one-transformer-block-sp-on)
-- [Part 4 — Training loop changes](#part-4--training-loop-changes)
-- [Part 5 — Mixed precision (AMP) and loss scaling](#part-5--mixed-precision-amp-and-loss-scaling)
-  - [Why mixed precision](#why-mixed-precision)
-  - [What autocast actually does](#what-autocast-actually-does)
-  - [Why loss scaling is needed](#why-loss-scaling-is-needed)
-  - [The GradScaler step (order matters)](#the-gradscaler-step-order-matters)
-  - [bf16 vs fp16: why bf16 skips the scaler](#bf16-vs-fp16-why-bf16-skips-the-scaler)
-  - [Advantages and disadvantages](#advantages-and-disadvantages)
-  - [Interaction with TP / SP](#interaction-with-tp--sp)
-- [Part 6 — Gradient flow: writing your own backward passes and reductions](#part-6--gradient-flow-writing-your-own-backward-passes-and-reductions)
-  - [A.1 How PyTorch autograd actually works](#a1-how-pytorch-autograd-actually-works)
-  - [A.2 The forward/backward duality of communication ops](#a2-the-forwardbackward-duality-of-communication-ops)
-  - [A.3 How gradient reduction for weights happens in this codebase](#a3-how-gradient-reduction-for-weights-happens-in-this-codebase)
+- [What changed vs. chapter 3](#what-changed-vs-chapter-3)
+- [Part 1 — Why pipeline parallelism](#part-1--why-pipeline-parallelism)
+  - [The pipeline bubble](#the-pipeline-bubble)
+- [Part 2 — Splitting the model across stages](#part-2--splitting-the-model-across-stages)
+- [Part 3 — Parallel state: the 3-D rank layout](#part-3--parallel-state-the-3-d-rank-layout)
+- [Part 4 — Point-to-point communication](#part-4--point-to-point-communication)
+  - [Autograd across the stage boundary](#autograd-across-the-stage-boundary)
+- [Part 5 — The 1F1B schedule](#part-5--the-1f1b-schedule)
+  - [GPipe vs 1F1B, step by step (3 GPUs)](#gpipe-vs-1f1b-step-by-step-3-gpus)
+  - [Interleaved (virtual) pipeline parallelism](#interleaved-virtual-pipeline-parallelism)
+- [Part 6 — Training-loop changes](#part-6--training-loop-changes)
 - [Putting it together](#putting-it-together)
 
 ---
 
-## What changed vs. chapter 2
+## What changed vs. chapter 3
 
-| Area | Chapter 2 | Chapter 3 |
+Chapter 3 split each **layer** across GPUs (tensor parallel) and sharded the
+**batch** across replicas (data parallel). Pipeline parallelism is the third
+axis: it splits the model **by depth** — different GPUs own different *layers*.
+
+| Area | Chapter 3 | Chapter 4 |
 | --- | --- | --- |
-| Parallelism | DDP only (replicate model, shard batch) | **TP** splits layers across GPUs; **DP** shards batch across TP replicas |
-| [`model/parallel_state.py`](model/parallel_state.py) | — | new — TP/DP process groups (Megatron-style) |
-| [`model/mappings.py`](model/mappings.py) | — | new — autograd collectives for TP/SP |
-| [`model/tp_layers.py`](model/tp_layers.py) | — | new — [`ColumnParallelLinear`](model/tp_layers.py#L29-L88), [`RowParallelLinear`](model/tp_layers.py#L91-L160) |
-| Linear layers | `nn.Linear` everywhere | column/row parallel matmuls |
-| Activations | full `(B, S, D)` on every rank | optional `(B, S/tp, D)` with sequence parallel |
-| Trainer | `DistributedDataParallel` wrapper | manual grad sync over **DP group** only |
-| Sampler | `world_size` / `rank` | `data_parallel_world_size` / `data_parallel_rank` |
+| Parallelism | TP + SP + DP | **+ pipeline parallel (PP)** along model depth |
+| [`model/parallel_state.py`](model/parallel_state.py) | TP/DP groups | **+ PP groups**, 3-D `tp·dp·pp` layout, `next/prev` stage ranks |
+| [`model/pipeline_parallel.py`](model/pipeline_parallel.py) | — | new — p2p send/recv + the **1F1B schedule** |
+| [`model/transformer.py`](model/transformer.py) | whole model on every TP rank | **stage-sharded**: `pre_process`/`post_process`, `set_input_tensor()` |
+| [`model/config.py`](model/config.py) | — | `pipeline_model_parallel_size`, `num_layers_per_stage` |
+| [`train/trainer.py`](train/trainer.py) | one batch / step | **micro-batches** streamed through the pipe; loss logged on last stage |
+| [`train/train.py`](train/train.py) | — | `--pipeline-model-parallel-size`, `--num-microbatches` |
 
-RoPE, dataset packing, and the pre-norm block structure are unchanged from chapter 2.
+The model math, RoPE, dataset, TP/SP collectives, and mixed precision are
+unchanged from chapter 3.
 
 ---
 
-## Part 1 — Parallel state
+## Part 1 — Why pipeline parallelism
 
-Megatron-LM centralises process groups in `megatron/core/parallel_state.py`.
-Our [`model/parallel_state.py`](model/parallel_state.py) is a **minimal subset** for this chapter.
+Tensor parallelism is bandwidth-hungry: every layer does an all-reduce, so it
+only scales well *inside* one NVLink node. When a model is too deep to fit even
+after TP+SP, you instead cut the **stack of layers** into contiguous chunks and
+put each chunk on a different GPU (or different node). A micro-batch flows
+through stage 0 → stage 1 → … → stage P−1; only a single activation tensor
+crosses each stage boundary, so the communication is tiny compared to TP.
 
-### Rank layout (TP=2, 8 GPUs)
+```
+            stage 0            stage 1            stage 2            stage 3
+input ──► [layers 0-1] ──h──► [layers 2-3] ──h──► [layers 4-5] ──h──► [layers 6-7] ──► loss
+GPU:          0                  1                  2                  3
+```
 
-With `world_size = 8` and `tensor_model_parallel_size = 2`:
+Only the hidden state `h` (shape `(B, S, D)`) is sent between stages — one
+send/recv per boundary per micro-batch.
+
+### The pipeline bubble
+
+The catch: if you naively run one batch, stage 1 sits idle while stage 0 works,
+then stage 2 idles while stage 1 works, etc. With `P` stages, only `1/P` of the
+GPUs are busy at any instant — terrible utilization.
+
+The fix is to chop the global batch into `m` **micro-batches** and keep them
+in flight at once, so several stages compute simultaneously. The idle time at
+the start (filling the pipe) and end (draining it) is the **bubble**. Its
+fraction of total time is approximately:
+
+```
+bubble fraction ≈ (P - 1) / (m + P - 1)
+```
+
+So you want `m ≫ P`. With `P = 4` and `m = 8` the bubble is `3/11 ≈ 27%`; with
+`m = 32` it drops to `3/35 ≈ 9%`. This is why [`train/trainer.py`](train/trainer.py) warns when
+`num_microbatches < pipeline_model_parallel_size`.
+
+---
+
+## Part 2 — Splitting the model across stages
+
+Each rank builds **only its slice** of the network. The
+[`Transformer`](model/transformer.py) constructor takes `pre_process` / `post_process` flags
+(defaulted from the pipeline rank):
+
+- **First stage** (`pre_process`): owns the token embedding. It embeds
+  `input_ids` and (with SP) scatters the sequence.
+- **Last stage** (`post_process`): owns the final norm + LM head and computes
+  the loss.
+- **Every stage**: owns `num_layers / pp` contiguous transformer blocks and the
+  (cheap, replicated) RoPE tables.
+
+`forward()` branches on the stage ([`model/transformer.py`](model/transformer.py#L112-L150)):
+
+```python
+if self.pre_process:
+    x = self.token_embedding(input_ids)   # first stage embeds tokens
+    x = self._maybe_shard_sequence(x)
+else:
+    x = self.input_tensor                 # other stages start from the received hidden
+
+for block in self.blocks:                 # this stage's slice of the depth
+    x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
+
+if not self.post_process:
+    return x                              # hand the hidden state to the next stage
+x = self.final_norm(x)
+return self.lm_head(x)                     # last stage produces logits
+```
+
+The hidden state coming from the previous stage is stashed by
+[`set_input_tensor()`](model/transformer.py#L84-L91), which the schedule calls before each forward.
+`input_ids` is passed to **every** stage (it is tiny) so each stage can derive
+`seq_len`, the device, and the causal mask — but only the first stage actually
+embeds it.
+
+---
+
+## Part 3 — Parallel state: the 3-D rank layout
+
+[`initialize_model_parallel()`](model/parallel_state.py#L49) now builds **three** group families.
+Ranks are ordered with TP **innermost**, DP in the middle, PP **outermost**
+(Megatron's `tp-dp-pp` order). For indices `(pp, dp, tp)`:
+
+```
+global_rank = pp · (dp_size · tp_size) + dp · tp_size + tp
+```
+
+Example — `world_size = 8`, `tp = 2`, `pp = 2`, so `dp = 2`:
+
+
+```
+                 DP MODEL REPLICA 0                 DP MODEL REPLICA 1
+              ┌───────────────────────┐         ┌───────────────────────┐
+  TP RANK 0:  │  0   === pp ==>    4  │         │  2   === pp ==>    6  │
+              │-----------------------│         │-----------------------│
+  TP RANK 1:  │  1   === pp ==>    5  │         │  3   === pp ==>    7  │
+              └───────────────────────┘         └───────────────────────┘
+                 ↑                 ↑               ↑                 ↑
+              PP RANK 0       PP RANK 1         PP RANK 0       PP RANK 1
+  PP rings (carry activations forward / grads back):  0─4   1─5   2─6   3─7
+  DP rings (average grads):  0─2  1─3  (stage 0)   4─6  5─7  (stage 1)
+```
+
+**Why this order (and not, say, contiguous replicas `{0,1,2,3}` / `{4,5,6,7}`)?**
+The rule is: give the chattiest collective the closest GPUs, because consecutive
+global ranks share the fastest link (intra-node NVLink) and distance grows as you
+cross node/network boundaries. The per-axis communication volume is:
+
+| Axis | What it communicates | Frequency / volume |
+| --- | --- | --- |
+| **TP** | all-reduce activations *inside every layer* | Highest — every layer, fwd + bwd |
+| **DP** | all-reduce the *full gradient buffer* | Medium — once per step |
+| **PP** | point-to-point send of *one activation tensor* at stage boundaries | Lowest — tiny, latency-tolerant |
+
+So TP is **innermost** (always adjacent, stays on NVLink), DP is **middle** (next
+closest, `[0,2]`), and PP is **outermost** (farthest, `[0,4]`) since its tiny
+point-to-point sends tolerate the slowest links. Making replicas contiguous would
+be the `tp-pp-dp` order instead — it puts PP close (`[0,2]`) and pushes DP's large
+gradient all-reduce onto the slow links (`[0,4]`), which is backwards. (On a single
+8-GPU NVLink node every GPU is equidistant, so the ordering only starts to matter
+across multiple nodes.)
+
+[`get_pipeline_model_parallel_next_rank()`](model/parallel_state.py#L230) / `prev_rank()` resolve the global
+ranks of the adjacent stages from the per-process pipeline rank list, and
+[`is_pipeline_first_stage()`](model/parallel_state.py#L220-L228) / `is_pipeline_last_stage()` gate the
+embedding / LM-head logic.
+
+### Group counts and ranks (TP=2, PP=2, DP=2 — 8 GPUs)
+
+Chapter 3 had two axes (TP, DP); now there are **three**. With `world_size = 8`,
+`tensor_model_parallel_size = 2`, `pipeline_model_parallel_size = 2` (so `dp = 2`):
 
 | Concept | Count | Meaning |
 | --- | --- | --- |
-| **TP groups** | 4 | `[0,1] [2,3] [4,5] [6,7]` — each pair is one full model |
-| **TP ranks** | 2 | Position inside a TP group: which weight shard you hold (`0` or `1`) |
-| **DP groups** | 2 | `[0,2,4,6]` and `[1,3,5,7]` — gradient-sync groups |
-| **DP ranks** | 4 | Which batch shard you train on (`0 … 3`); used by `DistributedSampler` |
+| **TP groups** | 4 | `[0,1] [2,3] [4,5] [6,7]` — each pair splits one *stage's* weights |
+| **TP ranks** | 2 | Which weight shard you hold inside the pair (`0` or `1`) |
+| **PP groups** | 4 | `[0,4] [1,5] [2,6] [3,7]` — the stages of one model, in order |
+| **PP ranks** | 2 | Which stage you are: `0` = embedding+first layers, `1` = last layers+LM head |
+| **DP groups** | 4 | `[0,2] [1,3] [4,6] [5,7]` — gradient-sync groups |
+| **DP ranks** | 2 | Which batch shard you train on (`0` or `1`); used by `DistributedSampler` |
 
-Every GPU sits in exactly one TP group and one DP group. Example:
+Every GPU sits in exactly **one TP group, one PP group, and one DP group**:
 
-| GPU | TP group | TP rank | DP group | DP rank |
-| --- | --- | --- | --- | --- |
-| 0 | [0,1] | 0 | [0,2,4,6] | 0 |
-| 1 | [0,1] | 1 | [1,3,5,7] | 0 |
-| 2 | [2,3] | 0 | [0,2,4,6] | 1 |
-| 3 | [2,3] | 1 | [1,3,5,7] | 1 |
+| GPU | PP rank (stage) | TP group | TP rank | DP group | DP rank |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0 | [0,1] | 0 | [0,2] | 0 |
+| 1 | 0 | [0,1] | 1 | [1,3] | 0 |
+| 2 | 0 | [2,3] | 0 | [0,2] | 1 |
+| 3 | 0 | [2,3] | 1 | [1,3] | 1 |
+| 4 | 1 | [4,5] | 0 | [4,6] | 0 |
+| 5 | 1 | [4,5] | 1 | [5,7] | 0 |
+| 6 | 1 | [6,7] | 0 | [4,6] | 1 |
+| 7 | 1 | [6,7] | 1 | [5,7] | 1 |
 
-**TP group** — GPUs that split one model on the **same micro-batch**. GPUs 0
-and 1 together are one full model; neither GPU alone is. TP collectives
-(all-gather, reduce-scatter) run inside this group during forward/backward.
+**How to think about each axis** — every GPU is a point in a 3-D grid
+`(pp, dp, tp)`, and each "group" is the set of GPUs you get by holding two of the
+three coordinates fixed and varying the third:
 
-**TP rank** — Which slice of each layer you own (e.g. first vs second half of
-a column-parallel weight). Your TP partner has the complementary slice.
+- **TP group** (fix `pp, dp`, vary `tp`) — GPUs that split **one stage of one
+  replica** on the **same data**. GPUs 0 and 1 together are stage 0 of replica 0;
+  neither alone is. TP collectives (all-gather / reduce-scatter) run *inside*
+  forward/backward. *Same data, different weights.*
+- **PP group** (fix `dp, tp`, vary `pp`) — the **stages of one model**, in depth
+  order. `[0,4]` means GPU 0 (layers 0–3, shard 0) feeds its hidden state to GPU 4
+  (layers 4–7, shard 0). They exchange **activations forward / gradients backward**
+  via p2p. *Same data, different layers.*
+- **DP group** (fix `pp, tp`, vary `dp`) — GPUs holding the **same stage and the
+  same weight shard**, but fed **different batch shards**. GPU 0 and GPU 2 are both
+  (stage 0, shard 0); after backward they **average gradients** so the replicas
+  stay in sync. *Same weights, different data.*
 
-**DP rank** — Which batch shard your TP group processes. There are four model
-replicas (four TP groups), each trained on a different shard. Global batch =
-`batch_size × 4`.
+So reading GPU 4's row: it is **stage 1** (second half of layers), **TP rank 0**
+(first weight shard of that stage), and **DP rank 0** (first batch shard). Its
+collaborators are GPU 5 (TP partner — other shard of the same layers), GPU 0 (PP
+partner — sends it activations), and GPU 6 (DP partner — averages its gradients).
+Three partners, one per axis. The global batch is `batch_size × dp = batch_size × 2`,
+and each step streams `num_microbatches` micro-batches through the 2 stages.
 
-**DP group** — All GPUs that hold the **same TP rank index** across different
-TP groups. GPU 0, 2, 4, 6 are all TP rank 0 (same weight slice, different
-batches); after backward they **average gradients** so every replica stays in
-sync for that slice. TP rank 1 GPUs `[1,3,5,7]` form the other DP group.
-
-```
-         TP pairs (same batch, split model)
-         ─────────────────────────────────
-DP rep 0:  [ GPU0  GPU1 ]  [ GPU2  GPU3 ]  [ GPU4  GPU5 ]  [ GPU6  GPU7 ]
-              tp0  tp1       tp0  tp1       tp0  tp1       tp0  tp1
-
-DP sync:   GPU0 ── GPU2 ── GPU4 ── GPU6   (all tp-rank-0, avg grads)
-           GPU1 ── GPU3 ── GPU5 ── GPU7   (all tp-rank-1, avg grads)
-```
-
-Call once after `dist.init_process_group()`:
-
-```python
-from model.parallel_state import initialize_model_parallel
-
-initialize_model_parallel(
-    tensor_model_parallel_size=2,
-    sequence_parallel=True,
-)
-```
-
-Helpers like [`get_tensor_model_parallel_group()`](model/parallel_state.py#L125-L127) and [`get_data_parallel_rank()`](model/parallel_state.py#L153-L156)
-mirror Megatron's API so you can map this chapter directly onto Megatron-LM
-when you outgrow the teaching implementation. The groups themselves are built in
-[`initialize_model_parallel()`](model/parallel_state.py#L36-L99).
+A handy sanity check: **TP pairs and DP pairs never overlap.** GPUs 4 and 5 share
+data but hold different weights (TP) → they talk *during* the step; GPUs 4 and 6
+share weights but see different data (DP) → they talk *after* the step. Mixing
+those two up is the classic bug (you average gradients across a TP pair and silently
+corrupt training).
 
 ---
 
-## Part 2 — Tensor parallelism
+## Part 4 — Point-to-point communication
 
-### The idea
+[`model/pipeline_parallel.py`](model/pipeline_parallel.py) wraps NCCL p2p into four primitives:
 
-Data parallelism replicates the **entire** model. Tensor parallelism splits
-**individual layers** so no single GPU holds the full weight matrix.
-
-For `Y = XA + b`, Megatron uses two primitives (see [`model/tp_layers.py`](model/tp_layers.py)):
-
-1. [**ColumnParallelLinear**](model/tp_layers.py#L29-L88) — split `A` along its output dimension (columns).
-   Each rank computes `Y_i = X A_i`. Used for Q/K/V projections and the up-proj
-   in the MLP. Each rank produces one part of the full result. Used when you have
-   the full input. 
-2. [**RowParallelLinear**](model/tp_layers.py#L91-L160) — split `A` along its input dimension (rows). Each rank
-   computes a partial result; an **all-reduce** sums them into the full output.
-   Used for the attention output projection and MLP down-proj. Row parallel linear
-   is used when the input itself is split. 
-
-Attention heads are split across TP ranks: with `H=8` and `tp=2`, each rank
-owns `H/tp = 4` heads. That requires `num_heads % tp == 0` and
-`d_model % tp == 0`.
-
-### Communication pattern (forward)
-
-Below, `tp=2` with two ranks in one TP group. Tensor shapes use `B` = batch,
-`S` = sequence length, `D` = `d_model`, `F` = `d_ff`, `H` = num heads.
-
-#### Primitives
-
-| Layer | Weight on each rank | Input | Output (per rank) | Collective after matmul |
-| --- | --- | --- | --- | --- |
-| **ColumnParallel** | `A_i` — output dim split | full `X` `(B,S,D)` | `(B,S,D/tp)` or `(B,S,F/tp)` | none (each rank keeps its slice) |
-| **RowParallel** | `A_i` — input dim split | parallel `X_i` `(B,S,D/tp)` | partial `(B,S,D)` | **all-reduce** (sum partials) |
-
-Column parallel = "split the output columns, everyone sees the same input."
-Row parallel = "split the input columns, each rank emits a partial output;
-**all-reduce** adds those partials into the full `(B,S,D)` vector."
-
-#### Attention block (TP 2)
-
-```
-  input x                          Q/K/V proj (ColumnParallel)
-  (B, S, D)  ── replicated ──►   local matmul on each rank
-  on both ranks                    no gather
-       │                           │
-       │                    ┌──────┴──────┬──────────────┐
-       │                    ▼             ▼              ▼
-       │                 Q rank0       K rank0        V rank0     (B,S,D/2)
-       │                 Q rank1       K rank1        V rank1
-       │                    │             │              │
-       │                    └──────┬──────┴──────────────┘
-       │                           ▼
-       │              reshape → (B, H/2, S, d_head) per rank
-       │                           │
-       │                           ▼
-       │              RoPE + softmax + matmul(V)   ← no comm (local heads)
-       │                           │
-       │                           ▼
-       │              merged context (B, S, D/2) per rank
-       │                           │
-       │                           ▼
-       │              out_proj (RowParallel, input_is_parallel=True)
-       │              partial output (B, S, D) on each rank
-       │                           │
-       │                           ▼
-       │              ★ ALL-REDUCE across TP group ★
-       │                           │
-       └──────────────────►  output (B, S, D)  ← full hidden state again
-```
-
-
-Step by step ([`model/attention.py`](model/attention.py#L61-L89), sequence parallel **off**):
-
-1. **Input** `(B,S,D)` — identical on both TP ranks (replicated activation).
-2. **Q/K/V** — [`ColumnParallelLinear`](model/tp_layers.py#L29-L88): each rank → `(B,S,D/2)`. No all-gather;
-   each rank owns half the heads.
-3. **Attention math** — purely local on `(B, H/2, S, d_head)`.
-4. **out_proj** — [`RowParallelLinear`](model/tp_layers.py#L91-L160): input `(B,S,D/2)`, weight shard
-   `(D, D/2)` → partial `(B,S,D)` on each rank.
-5. **All-reduce** — sum partials across the TP group → full `(B,S,D)` on every
-   rank. Bias is added after the all-reduce.
-
-#### MLP block
-
-```
-  input (B, S, D)  ── replicated on both ranks
-         │
-         ▼
-  fc1 (ColumnParallel)  →  (B, S, F/2) per rank     no collective
-         │
-         ▼
-  GELU + dropout          →  local
-         │
-         ▼
-  fc2 (RowParallel)       →  partial (B, S, D)        
-         │
-         ▼
-  ★ ALL-REDUCE across TP group★
-         │
-         ▼  
-  output (B, S, D)        full hidden state on both ranks
-```
-
-Same pattern as attention ([`model/mlp.py`](model/mlp.py)): column split on the up-proj,
-row split + **all-reduce** on the down-proj.
-
-#### When sequence parallel is on
-
-With SP enabled, activations between sublayers stay `(B, S/tp, D)` and row-parallel
-layers use [**reduce-scatter**](model/mappings.py#L253-L257) instead of [**all-reduce**](model/mappings.py#L212-L216). See
-[Part 3 — Sequence parallelism](#part-3--sequence-parallelism) for the full
-communication flow, memory accounting, and the reduce-scatter / all-gather
-decomposition of all-reduce.
-
-The collectives are implemented as [`torch.autograd.Function` wrappers](model/mappings.py#L110-L202) in
-[`model/mappings.py`](model/mappings.py), adapted from `megatron/core/tensor_parallel/mappings.py`.
-Backward passes invoke the **transpose** collective automatically (e.g. the
-all-reduce in forward becomes a split in backward).
-
----
-
-## Part 3 — Sequence parallelism
-
-### Why TP alone is not enough
-
-Tensor parallelism splits **weights**, but without sequence parallelism it still
-keeps **full-sequence activations** on every TP rank at several points:
-
-1. **Column-parallel inputs** — each rank holds the full `(B, S, D)` tensor
-   before Q/K/V and MLP fc1 (the [`copy_to_tensor_model_parallel_region`](model/mappings.py#L205-L209) path
-   replicates `X` on forward).
-2. **Row-parallel outputs** — after attention `out_proj` and MLP fc2, an
-   **all-reduce** produces the full `(B, S, D)` residual on **every** rank.
-
-For long contexts, activation memory — LayerNorm I/O, dropout buffers, residual
-stream between sublayers — dominates. These operations can be paralleized across  
-SP, since they only require all the hidden dimensions of their token. They dont 
-require other tokens in the prompt. Sequence parallelism shards the
-**sequence dimension** across the same TP group, so those tensors become
-`(B, S/tp, D)` for most of the block.
-
-Weights are unchanged; only activations (and their gradients) are split.
-
-### What gets smaller (memory)
-
-Rough per-rank activation size inside a block (`tp=2`, `bytes ≈ 2` for bf16):
-
-| Tensor | TP only | TP + SP |
-| --- | --- | --- |
-| Hidden state between sublayers | `B · S · D` | `B · (S/tp) · D` |
-| LayerNorm input/output | `B · S · D` | `B · (S/tp) · D` |
-| After row-parallel layer | `B · S · D` (all-reduce) | `B · (S/tp) · D` (reduce-scatter) |
-
-Across `L` layers, the residual stream alone saves about `(tp − 1) / tp` of
-sequence-shaped activation memory between attention and MLP. Attention still
-needs a temporary full `(B, S, D)` gather, but that buffer is short-lived
-compared to carrying full sequence through every LayerNorm and column-parallel
-input across the whole model.
-
-### The all-reduce decomposition (the "trick")
-
-An **all-reduce** on `N` elements can be decomposed as:
-
-```
-all-reduce(x)  =  all-gather( reduce-scatter(x) )
-```
-
-| Step | What each rank holds | Data moved (order of magnitude) |
-| --- | --- | --- |
-| **reduce-scatter** | `N/tp` elements (one slice, correctly summed) | `(tp−1)/tp · N` |
-| **all-gather** | `N` elements (full tensor restored) | `(tp−1)/tp · N` |
-
-So all-reduce is two phases of roughly equal communication volume. Megatron's
-sequence-parallel insight: **after a row-parallel layer, the next ops only need
-a part of the sequence** (LayerNorm, next column-parallel input). Stop after
-reduce-scatter — skip the all-gather half.
-
-```
-TP-only row-parallel output:
-  partial matmul  →  ALL-REDUCE  →  full (B,S,D) on every rank
-                     (= RS + AG, both done)
-
-TP + SP row-parallel output:
-  partial matmul  →  REDUCE-SCATTER  →  (B,S/tp,D) on each rank
-                     (RS only — AG dropped)
-```
-
-Same partial sums are combined; you simply **never materialise** the full
-`(B,S,D)` activation on every rank. Communication bytes in that step are
-comparable to the reduce-scatter phase of all-reduce — you trade a full
-activation tensor for a shard-sized one, not extra bandwidth.
-
-Production Megatron also **overlaps** these collectives with matmul/comm from
-adjacent layers (and backward with forward). This chapter does not implement
-overlap scheduling, but the decomposition is why SP does not inherently add a
-full extra all-to-all on top of TP.
-
-### What production grade overlap actually does (forward pass)
-
-In this chapter the column-parallel forward is **sequential**: first all-gather
-the full `(B, S, D)` input across the TP group, *then* run the GEMM.
-
-```
-naive:  [─── all-gather S ───][──────── GEMM ────────]   (GPU idle during AG)
-```
-
-Production Megatron (via Transformer Engine "userbuffers", enabled with
-`--tp-comm-overlap`) makes the all-gather and the GEMM **go hand in hand**. The
-sequence is split into chunks; while chunk *k* is being multiplied, chunk *k+1*
-is already being gathered over the network:
-
-```
-overlapped:
-  gather chunk0
-        gather chunk1 │ GEMM chunk0
-              gather chunk2 │ GEMM chunk1
-                    ...     │ GEMM chunk2
-                            │ GEMM chunk(last)
-```
-
-The communication is hidden behind compute, so the wall-clock cost collapses
-toward `max(all-gather, GEMM)` instead of their sum. The row-parallel side does
-the mirror image: the GEMM is pipelined with the **reduce-scatter** of its
-output chunks. None of this changes the bytes moved or the math — it only hides
-the latency.
-
-Even without userbuffers, the **backward** pass overlaps in a lighter way:
-Megatron launches the collective with `async_op=True`, runs an independent
-matmul (e.g. compute `grad_input` while the input all-gather is in flight), then
-`wait()`s only when the result is needed — relying on
-`CUDA_DEVICE_MAX_CONNECTIONS=1` so the collective kernel is queued before the
-compute it overlaps.
-
-### Communication flow (one transformer block, SP on)
-
-Legend: `[local]` = no collective · `G` = gather sequence · `RS` = reduce-scatter
-
-```
-ENTER BLOCK ─────────────────────────────────────────────── (B, S/tp, D)
-     │
-     ▼
-  norm1 [local]
-     │
-     ▼
-  ┌─ ATTENTION ─────────────────────────────────────────────
-  │  G  gather sequence ──────────────────────────► (B, S, D)
-  │      │
-  │      ▼
-  │  Q/K/V ColumnParallel [local matmul] ────────► (B, S, D/tp) each
-  │      │
-  │      ▼
-  │  softmax + matmul(V) [local on H/tp heads]
-  │      │
-  │      ▼
-  │  out_proj RowParallel [local matmul] ────────► partial (B, S, D)
-  │      │
-  │      ▼
-  │  RS reduce-scatter ──────────────────────────► (B, S/tp, D)
-  └────────────────────────────────────────────────────────
-     │
-     ▼
-  residual add [local]  (shard + shard)
-     │
-     ▼
-  norm2 [local]
-     │
-     ▼
-  ┌─ MLP ─────────────────────────────────────────────────
-  │  fc1 ColumnParallel [local on shard] ────────► (B, S/tp, F/tp i.e(D*4)/tp)
-  │      │
-  │      ▼
-  │  GELU + dropout [local]
-  │      │
-  │      ▼
-  │  fc2 RowParallel [local matmul] ─────────────► partial (B, S/tp, D)*
-  │      │
-  │      ▼
-  │  RS reduce-scatter ──────────────────────────► (B, S/tp, D)
-  └────────────────────────────────────────────────────────
-     │
-     ▼
-EXIT BLOCK ──────────────────────────────────────────────── (B, S/tp, D)
-
-* fc2 input is already sequence-sharded; row-parallel sums TP partials along
-  the feature axis, then RS re-shards along sequence.
-```
-
-**Where communication happens (summary):**
-
-| Step | Collective | Shape in / out |
-| --- | --- | --- |
-| Block input | — | `(B, S/tp, D)` |
-| Before attention | **gather** | `(B, S/tp, D)` → `(B, S, D)` |
-| Q/K/V, softmax | — | local |
-| After `out_proj` | **reduce-scatter** | partial `(B,S,D)` → `(B, S/tp, D)` |
-| MLP fc1, GELU | — | local on shard |
-| After fc2 | **reduce-scatter** | partial → `(B, S/tp, D)` |
-
-Compared to TP-only, SP adds **two gathers** and **two reduce-scatters** per
-block (attention + MLP), but removes the need to **store** full `(B,S,D)`
-activations between every sublayer.
-
-### Full-model flow
-
-From [`model/transformer.py`](model/transformer.py#L75-L102) — one forward pass, SP enabled, `tp=2`:
-
-```
-input_ids (B, S)
-     │
-     ▼
-embedding [local] ──────────────────────────────── (B, S, D)  replicated
-     │
-     ▼
-scatter ────────────────────────────────────────── (B, S/tp, D)  ◄── SP starts
-     │
-     ▼
-┌─ repeat L × transformer block (diagram above) ─── (B, S/tp, D)
-│
-     ▼
-final_norm [local] ─────────────────────────────── (B, S/tp, D)
-     │
-     ▼
-gather ─────────────────────────────────────────── (B, S, D)  (for loss / LM head)
-     │
-     ▼
-lm_head ColumnParallel + gather_output ─────────── (B, S, vocab)
-```
-
-1. **Embedding** — full `(B, S, D)` on each rank (replicated weights).
-2. **Scatter** — split sequence across TP group; no sum (each rank had identical
-   embedding output).
-3. **Blocks** — carry `(B, S/tp, D)`; collectives only at attention/MLP
-   boundaries as in the diagram above.
-4. **Final norm** — on the shard.
-5. **Gather** — restore full sequence before the LM head (loss needs all tokens).
-6. **LM head** — column-parallel vocab with `gather_output=True`.
-
-### TP-only vs TP+SP (collectives per block)
-
-| Location | TP only | TP + SP |
-| --- | --- | --- |
-| Column-parallel input | full `(B,S,D)` replicated | `(B,S/tp,D)` shard (no replicate) |
-| Before attention | — | **gather** → `(B,S,D)` |
-| After `out_proj` | **all-reduce** → `(B,S,D)` | **reduce-scatter** → `(B,S/tp,D)` |
-| After MLP fc2 | **all-reduce** → `(B,S,D)` | **reduce-scatter** → `(B,S/tp,D)` |
-
-### LayerNorm gradient note
-
-LayerNorm weights are **replicated** on every TP rank, but each rank normalises
-only its `S/tp` tokens. Weight gradients are partial sums; [`sync_gradients()`](train/distributed.py#L94-L117) in
-[`train/distributed.py`](train/distributed.py) **sums** them across the TP group after backward.
-
-### Requirements
-
-- `seq_len % tp == 0`
-- `--sequence-parallel` requires `--tensor-model-parallel-size > 1`
-
----
-
-## Part 4 — Training loop changes
-
-**Do not wrap a TP model in `DistributedDataParallel`.** DDP assumes every
-rank owns a full copy of every parameter. With TP, each rank owns a **shard**.
-
-Instead (Megatron's approach, simplified):
-
-1. `DistributedSampler` uses **DP rank / world size**, not global rank.
-2. After `loss.backward()`, call [`sync_gradients(model)`](train/distributed.py#L94-L117):
-   - **Average** every parameter gradient across the DP group.
-   - If sequence parallel is on, **sum** [LayerNorm gradients](model/transformer.py#L140-L146) across the TP group.
-
-TP layers already inserted the correct TP collectives during backward; the
-trainer only handles cross-replica batch sharding (DP) and replicated-weight
-corrections (SP LayerNorm).
-
----
-
-## Part 5 — Mixed precision (AMP) and loss scaling
-
-The trainer runs the forward pass under `torch.amp.autocast` and (for fp16)
-wraps the backward/step in a `torch.amp.GradScaler`:
-
-```128:178:Chapter3-TensorParallel,SequenceParallel,Parallelstate/train/trainer.py
-    amp_enabled = args.use_amp and device.type == "cuda"
-    amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
-```
-
-This section explains what each piece does and why.
-
-### Why mixed precision
-
-Default training keeps everything in fp32 (4 bytes, ~7 decimal digits of
-precision). On modern GPUs that wastes most of the available throughput:
-Tensor Cores run matmuls **much** faster in 16-bit, and 16-bit activations halve
-memory traffic and footprint.
-
-**Mixed** precision means: do the heavy, error-tolerant math (matmuls,
-convolutions) in 16-bit, but keep the precision-sensitive parts (the master
-weights, the optimizer state, reductions like LayerNorm/softmax accumulation) in
-fp32. You get most of the speed/memory win of 16-bit without the accuracy loss
-of training fully in 16-bit.
-
-| | fp32 | fp16 | bf16 |
+| Function | First stage | Last stage | Otherwise |
 | --- | --- | --- | --- |
-| Bytes | 4 | 2 | 2 |
-| Mantissa bits (precision) | 23 | 10 | 7 |
-| Exponent bits (range) | 8 | 5 | 8 |
-| Max value | ~3.4e38 | ~65504 | ~3.4e38 |
-| Needs loss scaling? | n/a | **yes** | no |
+| [`recv_forward`](model/pipeline_parallel.py#L88-L101) | returns `None` | recv hidden from prev | recv hidden from prev |
+| [`send_forward`](model/pipeline_parallel.py#L103-L115) | send hidden to next | no-op | send hidden to next |
+| [`recv_backward`](model/pipeline_parallel.py#L117-L130) | recv grad from next | returns `None` | recv grad from next |
+| [`send_backward`](model/pipeline_parallel.py#L132-L144) | no-op | send grad to prev | send grad to prev |
 
-The key takeaway: fp16 has the **same precision class** as bf16 but a **much
-smaller range** (max ~65504, and tiny numbers underflow to zero quickly). bf16
-keeps fp32's exponent, so it has the same range but coarser precision.
+Plus two **fused** ops used in the steady state — `send_output_tensor_fwd_recv_grad_bkwd`
+and `send_grad_bkwd_recv_input_tensor_fwd` — so a stage sends one tensor and receives the
+next in a single [`batch_isend_irecv`](model/pipeline_parallel.py#L37-L86). Batching all directions into one call
+avoids the classic "everyone sends, nobody receives" deadlock.
 
-### What autocast actually does
+**The p2p runs on the pipeline group** (not the world group). Mixing
+world-group p2p with sub-group collectives corrupts NCCL state; keeping p2p and
+the DP grad all-reduce on consistent communicators is required (see
+[Part 7](#part-7--gotchas-learned-the-hard-way)).
 
-`torch.amp.autocast` is a context manager that, for ops inside it, automatically
-picks a dtype per operation:
+### Autograd across the stage boundary
 
-- **Runs in 16-bit**: matmuls, linear layers, attention `Q·Kᵀ`, conv — anything
-  that benefits from Tensor Cores and tolerates lower precision.
-- **Stays in fp32**: reductions and numerically sensitive ops — softmax,
-  LayerNorm, `cross_entropy`, `sum`/`mean` over large axes — because summing many
-  small numbers in 16-bit loses accuracy.
+This is the elegant part. The tensor returned by `recv_forward` is created with
+`requires_grad=True`, so it is a **leaf** of this stage's autograd graph:
 
-Note that autocast only changes the dtype of the **forward** math. The model's
-parameters stay in fp32 (these are the "master weights"); autocast casts the
-inputs to each op on the fly. That is why we never call `model.half()`.
+1. Forward: `output = stage(input_tensor)` builds a graph from `input_tensor`.
+2. The next stage backprops and sends back `grad_output` (the gradient w.r.t.
+   the hidden it received — which *is* our `output`).
+3. [`backward_step`](model/pipeline_parallel.py#L217-L240) calls
+   `torch.autograd.backward(output, grad_tensors=grad_output)`. Autograd fills
+   `input_tensor.grad` and accumulates this stage's parameter grads.
+4. We ship `input_tensor.grad` to the previous stage with `send_backward`.
 
-```python
-with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-    logits = model(input_ids)                 # matmuls in 16-bit
-    loss = F.cross_entropy(...)               # autocast keeps this in fp32
-```
-
-### Why loss scaling is needed
-
-This problem is **specific to fp16**. In fp16 the smallest normal positive number
-is ~6e-5. During backprop, gradients are often much smaller than the activations
-that produced them — many legitimate gradient values fall **below** fp16's
-minimum and round to **zero** (underflow). Those zeros mean some weights simply
-stop learning.
-
-The fix is a scaling trick based on the chain rule being linear:
-
-```
-scaled_loss = loss × S            (S is a large constant, e.g. 2^16)
-grad(scaled_loss) = S × grad(loss)   ← every gradient shifted up, away from 0
-```
-
-So we:
-
-1. Multiply the loss by a large factor `S` **before** backward.
-2. Backprop — now the gradients are `S ×` bigger and land inside fp16's
-   representable range instead of underflowing.
-3. **Unscale** (divide by `S`) before the optimizer updates weights, so the
-   actual step size is unaffected.
-
-`GradScaler` also makes `S` **dynamic**: if a step produces `inf`/`nan`
-(it scaled too aggressively and overflowed), it **skips** that optimizer step and
-**halves** `S`; after many clean steps it **doubles** `S` to keep gradients as
-high-resolution as possible. This automatic search is why you rarely tune `S` by
-hand.
-
-### The GradScaler step (order matters)
-
-```167:178:Chapter3-TensorParallel,SequenceParallel,Parallelstate/train/trainer.py
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                sync_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                sync_gradients(model)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                optimizer.step()
-```
-
-| Call | What it does | Why here |
-| --- | --- | --- |
-| `scaler.scale(loss).backward()` | multiply loss by `S`, then backprop | gradients computed `S ×` larger, avoiding underflow (Happens in fp16) |
-| `scaler.unscale_(optimizer)` | divide existing grads by `S` | **must** unscale before grad clipping / DP averaging, otherwise the clip norm and the averaged values are off by `S` (Back to fp32) |
-| `sync_gradients(model)` | DP-average (and SP LayerNorm-sum) grads | operates on the **true** (unscaled) gradients |
-| `clip_grad_norm_` | clip on real gradient magnitudes | needs unscaled grads to compute a meaningful norm |
-| `scaler.step(optimizer)` | step **only if** no `inf`/`nan` | dynamic scaler skips bad steps |
-| `scaler.update()` | adjust `S` for next iteration | grow/shrink the scale factor |
-
-The ordering — **unscale → sync → clip → step** — is the part people get wrong.
-Clipping or averaging *scaled* gradients silently corrupts both.
-
-### bf16 vs fp16: why bf16 skips the scaler
-
-The scaler is constructed as `enabled=amp_enabled and amp_dtype == torch.float16`.
-On hardware that supports bf16, the trainer prefers bf16 **and disables the
-scaler entirely**, because:
-
-- bf16 has the **same exponent range as fp32**, so gradients don't underflow —
-  there is nothing to rescue, and no `inf`/`nan` from range overflow to guard
-  against.
-- That makes bf16 strictly simpler: no skipped steps, no scale-factor warmup, no
-  unscale bookkeeping.
-
-The price is bf16's 7 mantissa bits (vs fp16's 10) — coarser precision per value
-— but in practice the master fp32 weights and fp32 reductions absorb that, and
-bf16 has become the default for large-model training.
-
-### Advantages and disadvantages
-
-**Advantages**
-- **Speed**: 16-bit matmuls on Tensor Cores are often 2–8× faster than fp32.
-- **Memory**: activations and (optionally) grads are half the size, leaving room
-  for bigger batches / longer sequences — directly complementary to the TP/SP
-  memory savings in this chapter.
-- **Bandwidth**: half the bytes moved per activation/gradient.
-- **Accuracy preserved**: fp32 master weights + fp32 reductions keep convergence
-  close to full-precision training.
-
-**Disadvantages / costs**
-- **fp16 needs loss scaling** and can still produce skipped steps early in
-  training while the scaler calibrates `S`.
-- **Numerical edge cases**: ops left in 16-bit that *should* be fp32 (custom
-  kernels, manual reductions) can silently degrade accuracy.
-- **Reduced precision** can hurt very sensitive models or tiny learning-rate
-  regimes; debugging `nan`s is harder.
-- **Complexity**: the scale/unscale/skip dance adds moving parts (mostly hidden
-  by `GradScaler`, but real when you write custom training logic).
-
-### Interaction with TP / SP
-
-Mixed precision is orthogonal to the parallelism in this chapter, but two details
-matter:
-
-1. **Unscale before `sync_gradients`.** DP averaging and SP LayerNorm-summing
-   must run on *unscaled* gradients; otherwise every cross-rank reduction carries
-   the `S` factor and the result is wrong. The trainer already orders it this way.
-2. **TP collectives run in the autocast dtype.** All-reduce / reduce-scatter on
-   activations happen in 16-bit (less comm volume), while gradient reductions in
-   `sync_gradients` operate on the fp32-backed `.grad` tensors. This keeps
-   communication cheap without sacrificing the precision of the weight update.
+The **last stage** has `grad_output = None`: its `output` is the scalar loss, so
+`backward(loss)` starts with the implicit gradient `1.0`. No hand-written
+gradient math anywhere — the framework stitches the per-stage graphs together
+through the p2p'd leaf tensors.
 
 ---
 
-## Part 6 — Gradient flow: writing your own backward passes and reductions
+## Part 5 — The 1F1B schedule
 
+[`forward_backward_pipelining_without_interleaving()`](model/pipeline_parallel.py#L243) implements Megatron's
+default **one-forward-one-backward** schedule. Each stage runs three phases
+(let `warmup = P − stage − 1`):
 
-### A.1 How PyTorch autograd actually works
-
-Every differentiable op in PyTorch is a node with two halves:
-
-- **forward**: takes inputs, produces outputs, and stashes anything it will need
-  later in `ctx`.
-- **backward**: receives `grad_output` (the gradient of the final loss `L` with
-  respect to this op's *output*) and must return the gradient of `L` with
-  respect to **each of the op's inputs**, in the same order.
-
-That second sentence is the entire contract. For a custom op you write a
-[`torch.autograd.Function`](model/mappings.py#L110-L118):
+1. **Warmup** — `warmup` forwards, filling the pipe. Activations are stashed.
+2. **Steady state** — alternate **1 forward + 1 backward**. After each forward
+   we immediately backprop the *oldest* in-flight micro-batch, so the number of
+   stored activations stays bounded (this is the whole point of 1F1B).
+3. **Cooldown** — `warmup` backwards, draining the pipe.
 
 ```python
-class MyOp(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, a, b, flag):     # 3 inputs after ctx
-        ctx.flag = flag               # stash non-tensor info for backward
-        return do_something(a, b)
+num_warmup = min(pp_size - pp_rank - 1, num_microbatches)
 
-    @staticmethod
-    def backward(ctx, grad_output):
-        # must return exactly 3 values: dL/da, dL/db, dL/dflag
-        return grad_a, grad_b, None   # None where an input needs no gradient
+for _ in range(num_warmup):                       # fill
+    inp = recv_forward(...)
+    out = forward_step(...);  send_forward(out)
+    stash(inp, out)
+
+inp = recv_forward(...)
+for i in range(num_remaining):                    # steady: 1F + 1B
+    out = forward_step(...)
+    grad = send_output_tensor_fwd_recv_grad_bkwd(out)        # send my fwd, get a bwd
+    stash(inp, out)
+    inp_old, out_old = pop_oldest()
+    in_grad = backward_step(inp_old, out_old, grad)
+    inp = send_grad_bkwd_recv_input_tensor_fwd(in_grad)     # send my bwd, get next fwd
+
+for _ in range(num_warmup):                       # drain
+    inp_old, out_old = pop_oldest()
+    grad = recv_backward(...)
+    send_backward(backward_step(inp_old, out_old, grad))
 ```
 
-Key rules, all of which you can see in `mappings.py`:
+The fused `send_output_tensor_fwd_recv_grad_bkwd` is what keeps 1F1B efficient: the
+gradient it receives belongs to an **earlier** micro-batch than the forward it
+just sent (FIFO ordering through the pipe), which is exactly the oldest stash we
+pop. With `pp_size = 1` this whole function degenerates to a plain
+forward/backward loop.
 
-| Rule | Why | Where |
+### GPipe vs 1F1B, step by step (3 GPUs)
+
+GPipe and 1F1B push the **same** `m` micro-batches through the **same** `P`
+stages and finish in the **same** wall-clock time. They differ only in *when*
+each backward runs — and therefore in *how much activation memory* the early
+stages must hold.
+
+Every diagram below uses **3 GPUs (`P = 3`)** and **8 micro-batches (`m = 8`)**.
+Conventions:
+
+- One column = one time step. A forward and a backward each take one step, and
+  inter-stage transfer is treated as free.
+- `Fk` / `Bk` = forward / backward of micro-batch `k`; `··` = idle (bubble).
+- A backward can only start after the **next** stage has sent its gradient, so
+  reading the columns left→right shows gradients walking back **one stage per
+  step** — they never teleport to GPU0.
+
+#### Schedule A — GPipe: all forwards, then all backwards
+
+Each stage runs *all* its forwards (stashing every activation), then *all* its
+backwards:
+
+```
+time  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19  20
+GPU0  F0  F1  F2  F3  F4  F5  F6  F7  ··  ··  ··  ··  B0  B1  B2  B3  B4  B5  B6  B7
+GPU1  ··  F0  F1  F2  F3  F4  F5  F6  F7  ··  ··  B0  B1  B2  B3  B4  B5  B6  B7  ··
+GPU2  ··  ··  F0  F1  F2  F3  F4  F5  F6  F7  B0  B1  B2  B3  B4  B5  B6  B7  ··  ··
+      └─────────── fill ───────────┘        └────────── drain ──────────┘
+```
+
+How to read it:
+
+- **Forwards cascade diagonally** (top-left). GPU1 cannot start `F0` until GPU0
+  has produced it (t1→t2); GPU2 waits on GPU1 (t2→t3). That diagonal is the pipe
+  *filling*.
+- GPU2 (last stage) finishes its last forward `F7` at t10 and only **then** begins
+  the backward pass — GPipe holds every backward until all forwards are done. It
+  backprops **oldest-first** (`B0`, since `F0` arrived first), at t11. (The
+  micro-batch order of the backwards is technically a free choice in GPipe —
+  gradients only accumulate, so the sum is commutative — but oldest-first is the
+  natural loop order and matches the 1F1B schedule below.)
+- **Backwards cascade diagonally the other way.** `B0` is computed on GPU2 at t11,
+  arrives at GPU1 at t12, and GPU0 at t13 — one stage per step. This is the point
+  the old diagram hid: a gradient does **not** reach GPU0 the instant the last
+  stage produces it.
+- The two `··` triangles (top-right, bottom-left) are the **bubble** — GPUs idle
+  while the pipe fills and drains.
+
+#### The drawback: activation memory grows with `m`
+
+To run `Bk`, a stage must keep micro-batch `k`'s activations alive from its
+forward until its backward. In GPipe, GPU0 finishes forwarding `F7` at t8 but
+cannot begin *any* backward until t13 (no gradient has returned yet), so across
+t8–t12 it must hold **all eight** micro-batches at once:
+
+```
+time  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19  20
+GPU0  F0  F1  F2  F3  F4  F5  F6  F7  ··  ··  ··  ··  B0  B1  B2  B3  B4  B5  B6  B7
+held  1   2   3   4   5   6   7   8   8   8   8   8   7   6   5   4   3   2   1   0    (peak = m = 8)
+```
+
+The earliest stage is the worst case — its activations live the longest. Peak
+activation memory on stage 0 is proportional to **`m`**. That is GPipe's central
+tension: the very knob that shrinks the bubble (more micro-batches) blows up
+memory.
+
+#### Schedule B — 1F1B: backprop as early as possible
+
+1F1B keeps the identical fill and drain, but the moment the first gradient comes
+back it interleaves **one forward + one backward** per step, popping (and freeing)
+each activation as soon as its backward runs:
+
+```
+time  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19  20
+GPU0  F0  F1  F2  ··  ··  B0  F3  B1  F4  B2  F5  B3  F6  B4  F7  B5  ··  B6  ··  B7
+GPU1  ··  F0  F1  ··  B0  F2  B1  F3  B2  F4  B3  F5  B4  F6  B5  F7  B6  ··  B7  ··
+GPU2  ··  ··  F0  B0  F1  B1  F2  B2  F3  B3  F4  B4  F5  B5  F6  B6  F7  B7  ··  ··
+      └warm┘      └──────────── steady (1F1B) ────────────┘      └ cooldown ┘
+                  warmup length = P − stage − 1
+```
+
+Same schedule, collapsed to the **phase** each GPU is in at each step — `F` =
+warmup (forward-only, filling the pipe), `FB` = steady state (1F1B: it alternates
+one forward and one backward each step), `B` = cooldown (backward-only, draining),
+`··` = idle (not started yet, or already finished):
+
+```
+time  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19  20
+GPU0  F   F   FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  B   B   B   B
+GPU1  ··  F   FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  B   B   ··
+GPU2  ··  ··  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  FB  ··  ··
+```
+
+Read any column top-to-bottom to see the whole pipeline's state at that instant.
+The forward-only (`F`) and backward-only (`B`) bands shrink toward the last stage,
+so **GPU2 is pure `FB`** — the deepest stage has no warmup or cooldown of its own,
+and is the first to reach (and last to leave) the steady state. The early stages
+carry the bubble: GPU0 spends the most time outside `FB`. (Within a band a GPU can
+still idle on a given step — e.g. GPU0 at t4–t5 — as the op diagram above shows;
+the band marks the *phase*, not that every step is busy.)
+
+Trace the **first gradient** — same diagonal, no teleporting:
+
+- GPU2 does `F0` (t3) then immediately `B0` (t4): the last stage owns the loss,
+  so it backprops at once (warmup = 0).
+- `B0` walks back one stage per step: GPU1 at t5, GPU0 at t6.
+- That round trip is exactly why GPU0 idles at t4–t5. Its `P − 1 = 2` warmup
+  forwards (`F0, F1`) keep it busy, but the first gradient's round trip is longer
+  still, so a small bubble remains. **It is paid once** — from `B0` on, a gradient
+  lands every step and GPU0 alternates F/B (the fully packed `F3 B1 F4 B2 …`
+  steady region) with no further stalls until cooldown.
+
+Now the memory. GPU0 runs `B0` at t6 and frees micro-batch 0 *before* forwarding
+`F3` at t7. Each later forward is matched by a backward that frees an activation,
+so GPU0 never holds more than `P` micro-batches even though `m = 8`:
+
+```
+time  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19  20
+GPU0  F0  F1  F2  ··  ··  B0  F3  B1  F4  B2  F5  B3  F6  B4  F7  B5  ··  B6  ··  B7
+held  1   2   3   3   3   2   3   2   3   2   3   2   3   2   3   2   2   1   1   0    (peak = P = 3)
+```
+
+Notice the `held` row oscillates around `P = 3` forever instead of climbing to
+`m`: that is the 1F1B invariant, and it is exactly what `input_tensors.pop(0)`
+after every steady forward enforces in the code.
+
+#### Same bubble, bounded memory
+
+Line the two grids up: **both finish at t20.** Same makespan, same bubble, same
+throughput — the entire difference is the `held` row (peaks at `m = 8` for GPipe,
+flat at `P = 3` for 1F1B).
+
+| | GPipe | 1F1B |
 | --- | --- | --- |
-| Call `MyOp.apply(...)`, never `MyOp.forward(...)` | `.apply` runs forward **and** registers the node in the autograd graph so `backward` is invoked later | [`scatter_to_sequence_parallel_region`](model/mappings.py#L233-L237) |
-| Return one gradient per forward input, same order | autograd matches them positionally | every `backward` in the file |
-| Return `None` for non-tensor / non-differentiable inputs (a `group`, an `int`, a `bool`) | there is no gradient w.r.t. a process group | [`_CopyToModelParallelRegion.backward`](model/mappings.py#L116-L118) returns `..., None` |
-| The op only returns grads for **its own inputs** | weight/bias grads come from the `F.linear` node next door, computed automatically | see A.5 |
+| Makespan (this example) | 20 steps | 20 steps |
+| Bubble fraction | `(P−1)/(m+P−1)` = 2/10 = 1/5 | **same** = 1/5 |
+| Peak activations (stage 0) | `m` = 8 | **`P` = 3** |
+| As `m` grows | grows with `m` | stays `≈ P` |
 
-The chain rule is what stitches the nodes together: autograd walks the graph in
-reverse, handing each node's `backward` the `grad_output` produced by the node
-downstream of it. You only ever write the *local* derivative; PyTorch composes
-them.
+With `m = 8, P = 3` the saving is 8 vs 3, and the scaling is `m` vs `P`: at
+`m = 64, P = 4`, GPipe must stash **64** micro-batches on stage 0 while 1F1B
+stashes **4**. That is why 1F1B is the production default — you get GPipe's bubble
+with bounded activation memory, which in turn lets you raise `m` to shrink the
+bubble *without* running out of memory.
 
-### A.2 The forward/backward duality of communication ops
+The code maps directly onto Schedule B: the warmup loop is the `··`-padded
+`F`-only prefix, `send_output_tensor_fwd_recv_grad_bkwd` in the steady loop is the F/B
+interleave that waits for the diagonal gradient, and the cooldown loop drains the
+last `warmup` backwards.
 
-A communication collective is just a (linear) function of its inputs, so its
-backward is the **transpose/adjoint** of that function. Four tiny scalar
-examples give you all the cases you will ever need.
+### Interleaved (virtual) pipeline parallelism
 
-**Case 1 — addition / all-reduce → backward is identity (pass-through).**
-An all-reduce computes a sum across ranks, `y = x_0 + x_1`
+We do **not** implement this in chapter 4 — plain 1F1B is enough to learn the
+mechanics — but it is the next lever Megatron pulls to shrink the bubble, so it
+is worth understanding at a high level.
 
-```
-FORWARD PASS
-
-         GPU HAS      OP         GPU OUTPUT
-                  _ _ _ _ _
-GPU 0 :   x_0    |         |    y1 =   x_0 + x_1
-                 | ALL     |
-                 |         | 
-GPU 1 :   x_1    | REDUCE  |    y2 =   x_0 + x_1 
-                 |_ _ _ _ _|
-
-NOTE : y1 = y2 (all reduce)
-
-BACKWARD PASS
-
-         GPU HAS     GPU NEEDS         OP 
-                                     _ _ _ _ _
-GPU 0 :  dL/dy1       dL/dx_0       |         |
-                                    |IDENTITY |
-                                    |         | 
-                                    |         |
-GPU 1 :  dL/dy2       dL/dx_1       |_ _ _ _ _| 
-
-NOTE : dL/dy1 = dL/dy2 since y1 = y2 . So dL/dx_0 = dL/dy * dy/dx_0 = dL/dy . Same for dL/dx_1
-                   
-```
-
-Each input gets `dL/dy` unchanged. Across ranks every rank already holds the
-same `dL/dy`, so the backward is a **no-op pass-through**. That is exactly
-[`_ReduceFromModelParallelRegion.backward`](model/mappings.py#L126-L128):
-`return grad_output, None`.
-
-**Case 2 — replication / copy → backward is all-reduce (sum).**
-The mirror image. The forward *copies* one value to many consumers: the same `x`
-is replicated to every rank, so `y1 = x` and `y2 = x`.
+**The idea.** In plain 1F1B each GPU owns **one contiguous block** of layers
+(one stage). The bubble `(P−1)/(m+P−1)` is fixed once `P` and `m` are chosen.
+Interleaving (a.k.a. *virtual pipeline parallelism*, VPP) cuts the model into
+`v` times more chunks than there are GPUs and hands each GPU **several smaller,
+non-contiguous chunks** — its *virtual stages* / *model chunks*. With `P = 4`
+and a virtual size `v = 2`, the 8-layer model becomes **8 virtual stages**, and
+each GPU owns two of them, interleaved round-robin:
 
 ```
-FORWARD PASS
+            chunk 0 (1st pass over the GPUs)      chunk 1 (2nd pass)
+GPU 0:  vstage 0  →  layers 0-1                vstage 4  →  layers 4-5
+GPU 1:  vstage 1  →  layers 2-3                vstage 5  →  layers 6-7   (example
+GPU 2:  vstage 2  →  layers 4-5                vstage 6  →  ...           with more
+GPU 3:  vstage 3  →  layers 6-7                vstage 7  →  ...           layers)
 
-         GPU HAS      OP         GPU OUTPUT
-                  _ _ _ _ _
-GPU 0 :    x     |         |    y1 =   x
-                 | COPY /  |
-                 |         | 
-GPU 1 :    x     | IDENTITY|    y2 =   x
-                 |_ _ _ _ _|
-
-NOTE : x is replicated, each rank just passes it through
-
-BACKWARD PASS
-
-         GPU HAS     GPU NEEDS         OP 
-                                     _ _ _ _ _
-GPU 0 :  dL/dy1       dL/dx        |         |
-                                   |  ALL    |
-                                   |         | 
-                                   | REDUCE  |
-GPU 1 :  dL/dy2       dL/dx        |_ _ _ _ _| 
-
-NOTE : x feeds y1 AND y2, so dL/dx = dL/dy1·∂y1/∂x + dL/dy2·∂y2/∂x = dL/dy1 + dL/dy2
-       Each rank holds one partial, summing them across ranks = all-reduce. This
-       is similar to data parallel
-
+forward of a micro-batch:  G0.v0 → G1.v1 → G2.v2 → G3.v3 ─┐  (wrap around)
+                           G0.v4 → G1.v5 → G2.v6 → G3.v7 ─┘ → loss
 ```
 
-A value used in `n` places sums `n` gradients. When `x` is **replicated across
-`n` ranks** and each rank produces its own partial gradient, reconstructing
-`dL/dx` means **summing those partials = all-reduce**. That is
-[`_CopyToModelParallelRegion.backward`](model/mappings.py#L116-L118):
-`return _reduce(grad_output, ...), None`.
+A micro-batch now sweeps the GPUs **`v` times** (once per chunk), wrapping from
+the last GPU back to the first between chunks.
 
-So Cases 1 and 2 are duals: **identity ↔ all-reduce**. `f` (copy, identity
-forward) sits at the entry of a column-parallel region; `g` (all-reduce forward)
-sits at its exit. Their backwards are each other.
-
-**Case 3 — scatter / split → backward is all-gather.**
-The forward *selects* disjoint pieces: a full vector `[x1, x2]` is split so rank
-0 keeps `x1` and rank 1 keeps `x2`. Each output element came from exactly one
-input element, so the gradient flows straight back to that slot.
+**Why it helps.** Each chunk is `1/v` the size, so its forward/backward is
+`1/v` as long. The pipe fills and drains in proportionally smaller units while
+the total compute is unchanged, so the bubble shrinks by roughly a factor of
+`v`:
 
 ```
-FORWARD PASS
-
-         GPU HAS         OP         GPU OUTPUT
-                     _ _ _ _ _
-GPU 0 : [x1, x2]    |         |    y1 =   x1
-                    | SCATTER |
-                    |   /     | 
-GPU 1 : [x1, x2]    | SPLIT   |    y2 =   x2
-                    |_ _ _ _ _|
-
-NOTE : full vector split into disjoint shards, one per rank
-
-BACKWARD PASS
-
-         GPU HAS     GPU NEEDS            OP 
-                                       _ _ _ _ _
-GPU 0 :  dL/dy1    [dL/dx1, dL/dx2]   |         |
-                                      |  ALL    |
-                                      |         | 
-                                      | GATHER  |
-GPU 1 :  dL/dy2    [dL/dx1, dL/dx2]   |_ _ _ _ _| 
-
-NOTE : y1=x1 and y2=x2 are disjoint, so dL/dx1=dL/dy1, dL/dx2=dL/dy2
-       Concatenating the per-rank pieces in rank order = all-gather (no sum)
-
+bubble fraction ≈ (P − 1) / (v·m + P − 1)      ( ≈ 1/v smaller than plain 1F1B )
 ```
 
-Concatenating disjoint per-rank gradients in rank order **is** an all-gather —
-no summation, because the positions don't overlap. That is
-[`_ScatterToSequenceParallelRegion.backward`](model/mappings.py#L159-L164)
-(and the TP variant [`_ScatterToModelParallelRegion`](model/mappings.py#L131-L139)).
+**The cost.** Each micro-batch crosses GPU boundaries `v×` more often, so you
+pay `v×` more point-to-point sends/recvs (more, smaller activation transfers).
+This only pays off when the inter-stage links are fast (NVLink / fast IB) and
+`m` is a multiple of `P`. Megatron overlaps that extra p2p with compute
+(`overlap_p2p_comm`) to hide most of it.
 
-**Case 4 — gather → backward is scatter *or* reduce-scatter.**
-The forward concatenates shards into the full tensor.
+**How Megatron implements it** (high level — see
+[`megatron/core/pipeline_parallel/schedules.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/pipeline_parallel/schedules.py)):
 
-```
-FORWARD PASS
+- **The model is a *list* of chunks.** Instead of one module, each rank holds
+  `model = [chunk_0, chunk_1, …]` (one `nn.Module` per virtual stage) and a
+  matching list of data iterators. `get_transformer_layer_offset()` in
+  `transformer_layer.py` computes which global layers a `(pp_rank, vp_stage)`
+  pair owns via `offset = vp_stage · total_virtual_chunks + pp_rank ·
+  num_layers_per_virtual_rank` — the interleaved (round-robin) layout above.
+- **`forward_backward_pipelining_with_interleaving()`** replaces the
+  non-interleaved schedule. It builds a **schedule lookup table** mapping every
+  `virtual_microbatch_id → (microbatch_id, model_chunk_id)`, where
+  `total_num_microbatches = num_microbatches · num_model_chunks`. Forward walks
+  chunk ids **upward** (`0,0,0,1,1,1,…`); backward walks them in **reverse**
+  (`model_chunk_id = num_model_chunks − 1 − id`).
+- **`microbatch_group_size_per_vp_stage`** controls how many contiguous
+  micro-batches run on one chunk before switching to the next chunk (the
+  `0,0,0,1,1,1` grouping in the table). It must lie in `[P, M]`; that grouping
+  is what keeps the steady state packed.
+- **Longer warmup.** `get_pp_rank_microbatches()` computes a larger
+  `num_warmup_microbatches` (more forwards in flight before the first
+  backward), since several chunks must be primed before 1F1B can begin.
+- **Same p2p plumbing.** Communication still rides the pipeline group with the
+  fused send/recv primitives from [Part 4](#part-4--point-to-point-communication);
+  the only change is that the activation handed off the last GPU **wraps back
+  to the first GPU** to start the next chunk, and there are `v×` as many such
+  hand-offs.
 
-         GPU HAS         OP         GPU OUTPUT
-                     _ _ _ _ _
-GPU 0 :    x1       |         |    y1 = [x1, x2]
-                    |  ALL    |
-                    |         | 
-GPU 1 :    x2       | GATHER  |    y2 = [x1, x2]
-                    |_ _ _ _ _|
+So interleaving reuses everything in this chapter — stage sharding, p2p,
+autograd-across-the-boundary, the 1F1B steady state — and just adds a second
+index (`model_chunk_id`) and a schedule table on top.
 
-NOTE : disjoint shards concatenated into the full tensor on every rank
+---
 
-BACKWARD PASS CASE A : no shared TP consumer → SCATTER
+## Part 6 — Training-loop changes
 
-         GPU HAS                             GPU NEEDS         OP 
-                                                           _ _ _ _ _
-GPU 0 : [dL/dy1] = [dL/dx1, dL/dx2]           dL/dx1      |         |
-                                                          | SCATTER |
-                                                          |   /     | 
-GPU 1 : [dL/dy2] = [dL/dx1, dL/dx2]           dL/dx2      | SPLIT   |
-                                                          |_ _ _ _ _| 
+[`_train_pipeline()`](train/trainer.py#L258) replaces the single-batch step with a schedule call:
 
-NOTE : each rank's grad already correct, just hand back its own slice
+- **Micro-batches.** One optimizer step now consumes `num_microbatches`
+  micro-batches. A persistent [`_infinite_microbatches`](train/trainer.py#L127-L146) iterator feeds them; all
+  stages in a DP replica share the same sampler seed, so micro-batch `m` is
+  identical on every stage (first stage embeds its tokens, last stage scores its
+  labels — they line up).
+- **Loss scaling.** `forward_step` returns `loss / num_microbatches` for the
+  backward, so the gradients accumulated across micro-batches equal the mean
+  over the global batch.
+- **Gradient sync.** After the schedule, [`sync_gradients`](train/distributed.py) averages grads across
+  the **DP** group exactly as in chapter 3 — PP needs no extra grad sync
+  because the p2p'd boundary gradients already connect the stages.
+- **Logging from the last stage.** The loss only exists on the last stage, so
+  the last-stage `dp=0,tp=0` rank prints the metrics directly (no cross-stage
+  collective — see Part 7).
+- **Precision.** The pipeline path uses bf16 activations (no `GradScaler`), so
+  the cross-micro-batch gradient accumulation stays simple.
 
-BACKWARD PASS CASE B : gathered tensor fed a TP region → REDUCE-SCATTER
-NOTE : This assumes that the output produced after the gather is used in TP operation
-like column parallel etc, where the gradients coming back are based on differnt 
-shards of data i.e (partial gradients) so required a reduce scatter
-
-         GPU HAS                             GPU NEEDS         OP 
-                                                           _ _ _ _ _
-GPU 0 : [dL/dy1] = [dL/dx1, dL/dx2]           dL/dx1      |         |
-                                                          | REDUCE  |
-                                                          |         | 
-GPU 1 : [dL/dy2] = [dL/dx1, dL/dx2]           dL/dx2      | SCATTER |
-                                                          |_ _ _ _ _| 
-
-NOTE : every rank produced a partial grad over the WHOLE tensor (Case 2 pattern),
-       so sum across ranks THEN re-shard = reduce-scatter
-
-```
-
-The backward must hand each rank the slice of `grad_output` that belongs to it —
-a **split/scatter**. *Unless* the gathered tensor was then consumed in a way that
-makes every rank produce a partial gradient over the **whole** tensor, in which
-case those partials must be summed first — **reduce, then scatter =
-reduce-scatter**. This is the one case that isn't a fixed pair; A.3 explains
-exactly when each applies.
-
-Why is the backward of a gather sometimes a plain scatter and sometimes a
-reduce-scatter? It hinges on whether the gathered tensor feeds a **tensor-parallel
-region** where the same logical tensor is used by every rank.
-
-Concretely, in sequence parallelism the input to attention/MLP is
-sequence-sharded — each rank holds `(B, S/n, H)`. Before the TP matmuls we
-**all-gather** along the sequence to reconstruct the full `(B, S, H)` so every
-rank can compute against its weight shard. Now think about the backward:
-
-- Every rank ran `F.linear(full_x, weight_shard)`, so every rank produces a
-  partial `dL/d(full_x)` over the **entire** sequence (the Case-2 "replicated
-  input" pattern — `full_x` was effectively used by all ranks).
-- The true gradient for `full_x` is the **sum** of those partials across the TP
-  group. And the original tensor we need to return to is **sharded**.
-- Sum across ranks **and** re-shard in one collective = **reduce-scatter**.
-
-If instead the gathered tensor were used independently per rank (no shared
-TP consumer producing partials), each rank's incoming gradient is already
-correct and we just need to hand back the local slice = **plain scatter**.
-Another way of saying this is A plain split is only correct when all the 
-per-rank copies of the gathered tensor receive the same gradient. In that 
-case summing would just multiply by n (wrong), so you skip the sum and only 
-take your shard.
-
-That branch is selected by the `tensor_parallel_output_grad` flag, which the
-caller sets based on what happens to the gathered tensor downstream.
-
-Now this function reads cleanly:
-
-```167:186:Chapter3-TensorParallel,SequenceParallel,Parallelstate/model/mappings.py
-class _GatherFromSequenceParallelRegion(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, input_, group, tensor_parallel_output_grad: bool):
-        ctx.group = group
-        ctx.tensor_parallel_output_grad = tensor_parallel_output_grad
-        return _from_seq_first(
-            _gather_along_first_dim(_to_seq_first(input_), group)
-        )
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if ctx.tensor_parallel_output_grad:
-            scattered = _from_seq_first(
-                _reduce_scatter_along_first_dim(_to_seq_first(grad_output), ctx.group)
-            )
-        else:
-            scattered = _from_seq_first(
-                _split_along_first_dim(_to_seq_first(grad_output), ctx.group)
-            )
-        return scattered, None, None
-```
-
-- **forward**: all-gather a sequence shard `(B, S/n, H)` → full `(B, S, H)`. The
-  `_to_seq_first` / `_from_seq_first` transposes exist only because the NCCL
-  collective operates on dim 0; the gather itself is the point.
-- **backward, `tensor_parallel_output_grad=True`**: the gathered tensor fed a TP
-  region, so each rank holds a partial gradient over the full sequence →
-  **reduce-scatter** (sum across TP, then re-shard). This is the common path
-  when SP wraps the attention/MLP entry.
-- **backward, `tensor_parallel_output_grad=False`**: no shared TP consumer, so
-  just **split** the gradient back to shards.
-- **three return values** (`scattered, None, None`): forward took three inputs
-  (`input_`, `group`, `tensor_parallel_output_grad`); only the first is a tensor
-  needing a gradient.
-
-Its exact dual is [`_ReduceScatterToSequenceParallelRegion`](model/mappings.py#L189-L202):
-forward reduce-scatters (the `g`-style exit of a row-parallel layer under SP),
-backward all-gathers. Same duality table, read bottom-up.
-
-Summary table — memorise the left column, derive the rest:
-
-| Forward op | Backward op | Reason |
-| --- | --- | --- |
-| identity / copy (`f`) | all-reduce | replicated input → sum partials |
-| all-reduce (`g`) | identity | sum → pass-through |
-| scatter / split | all-gather | disjoint selection → reassemble (no sum) |
-| all-gather | scatter **or** reduce-scatter | depends on downstream use (A.3) |
-| reduce-scatter | all-gather | dual of gather-with-summed-grad |
-
-The governing principle in one line: **whenever the forward duplicates data, the
-backward sums (reduce); whenever the forward selects disjoint data, the backward
-reassembles (gather) with no sum.**
-
-
-### A.3 How gradient reduction for weights happens in this codebase
-
-Two distinct reductions run after `loss.backward()`, on two different axes. Both
-live in [`sync_gradients`](train/distributed.py#L94-L117):
-
-```106:117:Chapter3-TensorParallel,SequenceParallel,Parallelstate/train/distributed.py
-    for param in model.parameters():
-        if param.grad is None:
-            continue
-        dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=dp_group)
-        param.grad.div_(dp_size)
-
-    if mpu.sequence_parallel_is_enabled():
-        tp_group = mpu.get_tensor_model_parallel_group()
-        for param in model.parameters_for_sequence_parallel_allreduce():
-            if param.grad is None:
-                continue
-            dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=tp_group)
-```
-
-**1. Data-parallel all-reduce over the DP group — every parameter.** Within a DP
-group, corresponding ranks hold the **same** weights (whether replicated *or* the
-same TP shard) but trained on **different** data, so their gradients must be
-averaged. This applies to *all* params, including TP-sharded ones: rank 0 and
-rank 2 both own shard `A_0`, so `A_0`'s grad is averaged across them. (Note this
-is the **DP** axis — sharded weights are *not* summed over the **TP** axis,
-because there each rank owns a *different* shard; see
-[Part 2](#part-2--tensor-parallelism).)
-
-**2. Sequence-parallel all-reduce over the TP group — LayerNorm params only.**
-This is the subtle one. Under SP, LayerNorm weights (`γ`, `β`) are **replicated**
-across TP ranks, but each rank only saw a **shard of the sequence**. So each rank
-computes a partial `dL/dγ` from its local tokens (the Case-2 pattern again). The
-true gradient is the sum over all tokens = sum over ranks → an all-reduce over the
-TP group. The params are discovered by type via
-[`parameters_for_sequence_parallel_allreduce`](model/transformer.py#L131-L137),
-which yields exactly the [`SequenceParallelLayerNorm`](model/tp_layers.py#L163-L169)
-parameters.
-
-Putting the two axes together for each kind of parameter:
-
-| Parameter | DP all-reduce? | TP all-reduce (SP)? | Why |
-| --- | --- | --- | --- |
-| TP-sharded weights (`ColumnParallelLinear` / `RowParallelLinear`) | yes | no | each TP rank owns a distinct shard → grad already local on TP axis |
-| LayerNorm `γ`, `β` (replicated, SP) | yes | **yes** | replicated weight + sharded sequence → partial grads to sum on TP axis |
-| Embeddings / other replicated params | yes | no | replicated, but every rank saw the same data → grads already agree on TP axis |
-
-The ordering in the trainer matters: **unscale (if AMP) → `sync_gradients` →
-clip → optimizer step**. Reductions must run on *unscaled* grads, and clipping
-must run on *synced* grads (see [Part 5](#interaction-with-tp--sp)).
+Checkpoints are written **per stage** (`step_N_pp{stage}.pt`) by each stage's
+`dp=0,tp=0` rank, since each stage holds a different slice of the weights.
 
 ---
 
 ## Putting it together
 
-Representative 8-GPU run with TP=2 and sequence parallel (entrypoint:
-[`train/train.py`](train/train.py), trainer loop: [`train/trainer.py`](train/trainer.py)):
+Representative 8-GPU run with **TP=2, PP=2, DP=2** (entrypoint
+[`train/train.py`](train/train.py), loop [`train/trainer.py`](train/trainer.py)):
 
 ```bash
-cd Chapter3-TensorParallel,SequenceParallel,Parallelstate
+cd Chapter4-PipelineParallel
 pip install -r requirements.txt
 
 torchrun --standalone --nproc_per_node=8 -m train.train \
     --tensor-model-parallel-size 2 \
-    --sequence-parallel \
-    --num-steps 2000 \
-    --batch-size 8 \
-    --seq-len 256 \
-    --d-model 512 --num-heads 8 --num-layers 8 --d-ff 2048
+    --pipeline-model-parallel-size 2 \
+    --num-microbatches 8 \
+    --num-steps 300 --batch-size 8 --seq-len 256 \
+    --num-layers 8 --d-model 512 --num-heads 8 --d-ff 2048
 ```
 
 What happens:
 
-1. Eight processes initialise the world group, then [`initialize_model_parallel(2, sequence_parallel=True)`](model/parallel_state.py#L36-L99).
-2. TP pairs `[0,1]…[6,7]` each process the **same** micro-batch; DP groups
-   `[0,2,4,6]` and `[1,3,5,7]` see **different** batch shards.
-3. Global batch = `8 × 4 = 32` sequences; per-rank activation memory for
-   sequence-length tensors is roughly divided by `tp` inside the blocks.
-4. Rank 0 logs the DP-averaged loss and writes checkpoints.
+1. Eight processes build the `tp·dp·pp = 2·2·2` groups. Ranks `0-3` are stage 0
+   (embedding + layers 0-3), ranks `4-7` are stage 1 (layers 4-7 + LM head).
+2. Each optimizer step streams **8 micro-batches** through the 2-stage pipe with
+   the 1F1B schedule; global batch = `8 × 8 × 2 = 128` sequences.
+3. The last-stage `dp0,tp0` rank logs the DP-averaged loss.
 
-When the model still does not fit, the next levers are pipeline parallelism,
-context parallelism, and FSDP — topics for later chapters.
+Verified loss trajectories on `cw-dfw` (H100×8), all healthy (start ≈ `ln(vocab) ≈ 10.8`):
+
+| Config | start → end (loss) | throughput |
+| --- | --- | --- |
+| PP=2 (2 GPUs) | 10.28 → 6.40 (200 steps) | ~180k tok/s |
+| TP=2 · PP=2 · DP=2 | 10.37 → 5.98 (300 steps) | ~340k tok/s |
+| TP=2 · SP · PP=2 · DP=2 | 10.44 → 6.84 (200 steps) | ~325k tok/s |
+
+With sequence parallelism on, the inter-stage hidden state is sequence-sharded
+(`(B, S/tp, D)`); the schedule sizes its p2p buffers accordingly.
+
+When even PP+TP+DP is not enough, the next levers are
+[**interleaved (virtual) pipeline**](#interleaved-virtual-pipeline-parallelism)
+stages to shrink the bubble further (sketched in Part 5), **context
+parallelism**, and **FSDP** — topics for later chapters.
 
 Reference implementation: [Megatron-LM](https://github.com/NVIDIA/Megatron-LM)
-(`megatron/core/parallel_state.py`, `megatron/core/tensor_parallel/`).
+(`megatron/core/pipeline_parallel/{schedules,p2p_communication}.py`,
+`megatron/core/parallel_state.py`).

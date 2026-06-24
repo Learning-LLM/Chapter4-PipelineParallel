@@ -37,6 +37,7 @@ def is_main_process() -> bool:
 def setup(
     *,
     tensor_model_parallel_size: int = 1,
+    pipeline_model_parallel_size: int = 1,
     sequence_parallel: bool = False,
 ) -> torch.device:
     """Initialise distributed training and model-parallel groups."""
@@ -50,9 +51,14 @@ def setup(
             backend = "gloo"
             device = torch.device("cpu")
         dist.init_process_group(backend=backend)
-        if tensor_model_parallel_size > 1 or sequence_parallel:
+        if (
+            tensor_model_parallel_size > 1
+            or pipeline_model_parallel_size > 1
+            or sequence_parallel
+        ):
             mpu.initialize_model_parallel(
                 tensor_model_parallel_size,
+                pipeline_model_parallel_size,
                 sequence_parallel=sequence_parallel,
             )
         return device
@@ -81,6 +87,18 @@ def get_data_parallel_world_size() -> int:
     return get_world_size()
 
 
+def get_pipeline_model_parallel_world_size() -> int:
+    if mpu.model_parallel_is_initialized():
+        return mpu.get_pipeline_model_parallel_world_size()
+    return 1
+
+
+def is_pipeline_last_stage() -> bool:
+    if mpu.model_parallel_is_initialized():
+        return mpu.is_pipeline_last_stage()
+    return True
+
+
 def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
     if dist.is_available() and dist.is_initialized():
         if group is None and mpu.model_parallel_is_initialized():
@@ -89,6 +107,89 @@ def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None
         size = dist.get_world_size(group) if group is not None else dist.get_world_size()
         tensor /= size
     return tensor
+
+
+def verify_initial_parameter_consistency(model: torch.nn.Module) -> None:
+    """Assert that params which *must* match across ranks actually do.
+
+    Because :func:`model.random.model_parallel_manual_seed` seeds the RNG streams
+    *before* the model is built, initialization is consistent **by construction**:
+    replicated params are drawn from the shared default stream (identical on every
+    rank) and sharded weights from the tp-rank-offset stream (identical across DP
+    replicas at the same TP rank, distinct across a TP group). Rather than silently
+    *repair* the weights with a broadcast, this function *verifies* that contract —
+    a mismatch means a real seeding/init bug, so we raise instead of masking it.
+
+    Two invariants are checked, each by broadcasting the group source's copy into a
+    scratch tensor and comparing bit-for-bit against the local param:
+
+      1. **DP** — *every* param is identical across the data-parallel group (the
+         standard DDP invariant; this includes sharded weights, which must agree
+         across replicas at the same TP rank).
+      2. **TP** — the *replicated* params (token embedding, LayerNorms,
+         row-parallel biases) are identical across the tensor-parallel group. The
+         column-/row-parallel *shards* are expected to differ and are skipped.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+
+    from model.tp_layers import ColumnParallelLinear, RowParallelLinear
+
+    rank = dist.get_rank()
+    mp_ready = mpu.model_parallel_is_initialized()
+
+    def _assert_matches_src(param, name, src, group, axis):
+        """Broadcast ``src``'s copy of ``param`` and assert this rank equals it."""
+        ref = param.data.clone()
+        dist.broadcast(ref, src=src, group=group)
+        if not torch.equal(param.data, ref):
+            max_diff = (param.data.float() - ref.float()).abs().max().item()
+            raise RuntimeError(
+                f"[verify] parameter '{name}' differs across the {axis} group "
+                f"(rank {rank}, src {src}, max|delta|={max_diff:.3e}). Initialization "
+                f"is not consistent — check model_parallel_manual_seed() / seeding order."
+            )
+
+    # --- 1. DP: every param identical across data-parallel replicas ---------- #
+    dp_size = get_data_parallel_world_size()
+    if dp_size > 1:
+        if mp_ready:
+            dp_group = mpu.get_data_parallel_group()
+            tp_size = mpu.get_tensor_model_parallel_world_size()
+            # DP-group members are strided by tp_size; its first rank is:
+            dp_src = rank - mpu.get_data_parallel_rank() * tp_size
+        else:
+            # Pure data parallelism (mpu never initialized): the DP group is the
+            # whole world and rank 0 is its source.
+            dp_group = dist.group.WORLD
+            dp_src = 0
+        for name, param in model.named_parameters():
+            _assert_matches_src(param, name, dp_src, dp_group, "DP")
+        if is_main_process():
+            print(f"[verify] initial params identical across the DP group (size {dp_size})", flush=True)
+
+    # --- 2. TP: replicated params identical across the tensor-parallel group -- #
+    if mp_ready and mpu.get_tensor_model_parallel_world_size() > 1:
+        tp_group = mpu.get_tensor_model_parallel_group()
+        # TP ranks are consecutive, so the group's first rank is:
+        tp_src = rank - mpu.get_tensor_model_parallel_rank()
+        checked = 0
+        for module_name, module in model.named_modules():
+            if isinstance(module, ColumnParallelLinear):
+                continue  # weight + bias are sharded along the output dim
+            if isinstance(module, RowParallelLinear):
+                if module.bias is not None:  # weight is sharded; the bias is replicated
+                    _assert_matches_src(module.bias, f"{module_name}.bias", tp_src, tp_group, "TP")
+                    checked += 1
+                continue
+            # Everything else holds only replicated params (embedding, LayerNorm,
+            # ...); recurse=False so each param is checked once.
+            for pname, param in module.named_parameters(recurse=False):
+                name = f"{module_name}.{pname}" if module_name else pname
+                _assert_matches_src(param, name, tp_src, tp_group, "TP")
+                checked += 1
+        if is_main_process():
+            print(f"[verify] {checked} replicated params identical across the TP group", flush=True)
 
 
 def sync_gradients(model: torch.nn.Module) -> None:

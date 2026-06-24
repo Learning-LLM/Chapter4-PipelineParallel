@@ -16,6 +16,7 @@ from .mappings import (
     reduce_scatter_to_sequence_parallel_region,
     scatter_to_tensor_model_parallel_region,
 )
+from .random import tensor_model_parallel_rng
 
 
 def _tp_world_size() -> int:
@@ -70,11 +71,15 @@ class ColumnParallelLinear(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
-        if self.bias is not None:
-            fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight)
-            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
-            nn.init.uniform_(self.bias, -bound, bound)
+        # Both weight and bias are sharded along the output dim, so each rank
+        # owns a distinct slice: draw them from the tp-rank-offset RNG so the
+        # concatenated (full) tensor is a single i.i.d. init, not a tiled block.
+        with tensor_model_parallel_rng():
+            nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+            if self.bias is not None:
+                fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight)
+                bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+                nn.init.uniform_(self.bias, -bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.sequence_parallel or _tp_world_size() == 1:
@@ -136,7 +141,11 @@ class RowParallelLinear(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        # The weight is sharded along the input dim -> fork so each rank's slice
+        # differs. The bias is *replicated* (full ``out_features``), so it is
+        # initialized on the default stream to stay identical across the TP group.
+        with tensor_model_parallel_rng():
+            nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
         if self.bias is not None:
             fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight)
             bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0

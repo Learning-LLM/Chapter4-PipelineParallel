@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from . import parallel_state as mpu
+from .random import tensor_model_parallel_rng
 from .tp_layers import ColumnParallelLinear, RowParallelLinear
 
 
@@ -25,7 +26,12 @@ class MLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.fc1(x)
         x = self.act(x)
-        x = self.dropout(x)
+        # fc1 output is the column-parallel (split ``d_ff``) hidden state: use the
+        # tp-rank-offset RNG so the dropout mask over the full d_ff is i.i.d.
+        with tensor_model_parallel_rng():
+            x = self.dropout(x)
         x = self.fc2(x)
+        # fc2 all-reduces -> its output is replicated across the TP group, so this
+        # dropout stays on the default (TP-group-shared) RNG to keep it identical.
         x = self.dropout(x)
         return x

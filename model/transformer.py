@@ -1,4 +1,11 @@
-"""Decoder-only transformer with RoPE, tensor parallelism, and sequence parallelism."""
+"""Decoder-only transformer with RoPE, tensor, sequence, and pipeline parallelism.
+
+The model is **sharded along its depth** across pipeline stages. Each stage owns
+``config.num_layers_per_stage`` contiguous transformer blocks. Only the **first**
+stage holds the token embedding (``pre_process``); only the **last** stage holds
+the final norm and LM head (``post_process``). Intermediate stages receive a
+hidden state from the previous stage and emit one to the next.
+"""
 
 from __future__ import annotations
 
@@ -17,19 +24,39 @@ from .transformer_block import TransformerBlock
 
 
 class Transformer(nn.Module):
-    def __init__(self, config: TransformerConfig) -> None:
+    def __init__(
+        self,
+        config: TransformerConfig,
+        *,
+        pre_process: bool | None = None,
+        post_process: bool | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
 
-        self.token_embedding = nn.Embedding(
-            config.vocab_size, config.d_model, padding_idx=config.pad_token_id
-        )
+        # Which pipeline stage are we? First stage embeds tokens, last produces logits.
+        if pre_process is None:
+            pre_process = mpu.is_pipeline_first_stage()
+        if post_process is None:
+            post_process = mpu.is_pipeline_last_stage()
+        self.pre_process = pre_process
+        self.post_process = post_process
+
+        # Hidden state received from the previous pipeline stage (set each step).
+        self.input_tensor: torch.Tensor | None = None
+
+        # RoPE tables are cheap and needed on every stage (for attention).
         self.rotary = RotaryEmbedding(
             d_head=config.d_head,
             max_seq_len=config.max_seq_len,
             theta=config.rope_theta,
         )
-        self.embed_dropout = nn.Dropout(config.dropout)
+
+        if self.pre_process:
+            self.token_embedding = nn.Embedding(
+                config.vocab_size, config.d_model, padding_idx=config.pad_token_id
+            )
+            self.embed_dropout = nn.Dropout(config.dropout)
 
         self.blocks = nn.ModuleList(
             [
@@ -39,18 +66,28 @@ class Transformer(nn.Module):
                     d_ff=config.d_ff,
                     dropout=config.dropout,
                 )
-                for _ in range(config.num_layers)
+                for _ in range(config.num_layers_per_stage)
             ]
         )
-        self.final_norm = SequenceParallelLayerNorm(config.d_model)
-        self.lm_head = ColumnParallelLinear(
-            config.d_model,
-            config.vocab_size,
-            bias=False,
-            gather_output=True,
-        )
+
+        if self.post_process:
+            self.final_norm = SequenceParallelLayerNorm(config.d_model)
+            self.lm_head = ColumnParallelLinear(
+                config.d_model,
+                config.vocab_size,
+                bias=False,
+                gather_output=True,
+            )
 
         self.apply(self._init_weights)
+
+    def set_input_tensor(self, input_tensor: torch.Tensor | None) -> None:
+        """Stash the hidden state received from the previous pipeline stage.
+
+        The pipeline schedule calls this before ``forward()`` on every
+        non-first stage; the tensor becomes the block stack's input.
+        """
+        self.input_tensor = input_tensor
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -77,12 +114,24 @@ class Transformer(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run this stage's slice of the model.
+
+        * First stage: embed ``input_ids`` (and optionally scatter the sequence).
+        * Other stages: start from ``self.input_tensor`` (received over p2p).
+
+        ``input_ids`` is passed to every stage but only used for the embedding
+        (first stage) and for deriving ``seq_len`` / device / the causal mask.
+        """
         batch, seq_len = input_ids.shape
         device = input_ids.device
 
-        x = self.token_embedding(input_ids)
-        x = self.embed_dropout(x)
-        x = self._maybe_shard_sequence(x)
+        if self.pre_process:
+            x = self.token_embedding(input_ids)
+            x = self.embed_dropout(x)
+            x = self._maybe_shard_sequence(x)
+        else:
+            assert self.input_tensor is not None, "non-first stage needs set_input_tensor()"
+            x = self.input_tensor
 
         cos, sin = self.rotary(seq_len)
 
@@ -94,6 +143,10 @@ class Transformer(nn.Module):
 
         for block in self.blocks:
             x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
+
+        if not self.post_process:
+            # Hand the hidden state to the next pipeline stage.
+            return x
 
         x = self.final_norm(x)
         if self.config.sequence_parallel_enabled:
@@ -124,7 +177,7 @@ class Transformer(nn.Module):
 
     def num_parameters(self, non_embedding: bool = False) -> int:
         n = sum(p.numel() for p in self.parameters())
-        if non_embedding:
+        if non_embedding and self.pre_process:
             n -= self.token_embedding.weight.numel()
         return n
 

@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from . import parallel_state as mpu
 from .mappings import gather_from_sequence_parallel_region
+from .random import tensor_model_parallel_rng
 from .rotary_embedding import apply_rotary_emb
 from .tp_layers import ColumnParallelLinear, RowParallelLinear
 
@@ -81,9 +82,15 @@ class MultiHeadAttention(nn.Module):
             scores = scores + attn_mask
 
         attn = F.softmax(scores, dim=-1)
-        attn = self.attn_dropout(attn)
+        # attn is over this rank's *own* heads (num_heads_per_partition), a
+        # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
+        # the full head set is i.i.d. rather than the same pattern on every rank.
+        with tensor_model_parallel_rng():
+            attn = self.attn_dropout(attn)
 
         context = torch.matmul(attn, v)
         out = self.out_proj(self._merge_heads(context))
+        # out_proj (row-parallel) all-reduces -> replicated output, so this
+        # dropout stays on the default RNG to stay identical across the TP group.
         out = self.resid_dropout(out)
         return out

@@ -16,17 +16,23 @@ Enable sequence parallelism (requires TP > 1):
 from __future__ import annotations
 
 import argparse
+import os
+
+# Serialize GPU work queues so pipeline p2p and the parallel collectives keep a
+# deterministic order on the NCCL streams (Megatron sets this too). Must be set
+# before any CUDA / process-group initialization.
+os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 
 import torch
 
 from model.config import TransformerConfig
+from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
 
 from .dataset import DatasetArgs, PackedTextDataset
 from .distributed import (
     cleanup,
     get_local_rank,
-    get_rank,
     get_world_size,
     is_distributed,
     is_main_process,
@@ -58,6 +64,19 @@ def parse_args() -> argparse.Namespace:
         help="Number of GPUs that split each layer's weight tensors.",
     )
     parser.add_argument(
+        "--pipeline-model-parallel-size",
+        type=int,
+        default=1,
+        help="Number of pipeline stages the model's layers are split across.",
+    )
+    parser.add_argument(
+        "--num-microbatches",
+        type=int,
+        default=1,
+        help="Micro-batches per optimizer step (the pipeline depth to fill). "
+        "Should be >= pipeline-model-parallel-size for good utilization.",
+    )
+    parser.add_argument(
         "--sequence-parallel",
         action="store_true",
         help="Shard activations along sequence inside each TP group (requires TP > 1).",
@@ -68,7 +87,8 @@ def parse_args() -> argparse.Namespace:
         "--batch-size",
         type=int,
         default=8,
-        help="Per-DP-rank micro-batch size. Global batch = batch_size * data_parallel_size.",
+        help="Per-DP-rank micro-batch size. Global batch = "
+        "batch_size * num_microbatches * data_parallel_size.",
     )
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--warmup-steps", type=int, default=100)
@@ -94,9 +114,15 @@ def main() -> None:
             f"--tensor-model-parallel-size ({args.tensor_model_parallel_size}) "
             "when --sequence-parallel is set"
         )
+    if args.num_layers % args.pipeline_model_parallel_size != 0:
+        raise SystemExit(
+            f"--num-layers ({args.num_layers}) must be divisible by "
+            f"--pipeline-model-parallel-size ({args.pipeline_model_parallel_size})"
+        )
 
     device = setup(
         tensor_model_parallel_size=args.tensor_model_parallel_size,
+        pipeline_model_parallel_size=args.pipeline_model_parallel_size,
         sequence_parallel=args.sequence_parallel,
     )
     try:
@@ -105,7 +131,9 @@ def main() -> None:
                 print(
                     f"Distributed run: world_size={get_world_size()} "
                     f"tp={args.tensor_model_parallel_size} "
+                    f"pp={args.pipeline_model_parallel_size} "
                     f"sp={args.sequence_parallel} "
+                    f"micro_batches={args.num_microbatches} "
                     f"(rank 0 reporting; local_rank={get_local_rank()}, device={device})",
                     flush=True,
                 )
@@ -140,6 +168,7 @@ def main() -> None:
             pad_token_id=dataset.pad_token_id,
             rope_theta=args.rope_theta,
             tensor_model_parallel_size=args.tensor_model_parallel_size,
+            pipeline_model_parallel_size=args.pipeline_model_parallel_size,
             sequence_parallel=args.sequence_parallel,
         )
         if is_main_process() and config.vocab_size != dataset.vocab_size:
@@ -148,6 +177,12 @@ def main() -> None:
                 f"for tensor_model_parallel_size={args.tensor_model_parallel_size}",
                 flush=True,
             )
+
+        # Seed BEFORE constructing the model so init is consistent-by-construction:
+        # the default stream (same seed on every rank) makes replicated params
+        # identical, while sharded weights are drawn under the tp-rank-offset
+        # stream inside the TP layers' reset_parameters().
+        model_parallel_manual_seed(args.seed)
         model = Transformer(config)
         if is_main_process():
             print(f"Model parameters (local shard): {model.num_parameters():,}", flush=True)
@@ -156,13 +191,15 @@ def main() -> None:
             output_dir=args.output_dir,
             num_steps=args.num_steps,
             batch_size=args.batch_size,
+            num_microbatches=args.num_microbatches,
+            seq_len=args.seq_len,
             learning_rate=args.learning_rate,
             warmup_steps=args.warmup_steps,
             weight_decay=args.weight_decay,
             grad_clip=args.grad_clip,
             log_every=args.log_every,
             save_every=args.save_every,
-            seed=args.seed + get_rank(),
+            seed=args.seed,
             use_amp=not args.no_amp,
         )
 
